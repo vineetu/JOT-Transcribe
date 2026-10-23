@@ -108,6 +108,13 @@ actor E5EmbeddingService {
     private var lastFailure: (date: Date, error: Error)?
     private static let retryAfter: TimeInterval = 10 * 60
 
+    /// The model is loaded on first use (a search, Ask Jot retrieval, or
+    /// indexing a new recording) and dropped after this long unused. Loaded,
+    /// it holds ~95 MB of tokenizer tables plus the encoder — memory that
+    /// should not sit in the app between searches.
+    private static let idleUnloadAfter: Duration = .seconds(120)
+    private var idleUnloadTask: Task<Void, Never>?
+
     // MARK: - Locations
 
     static var modelsRoot: URL {
@@ -175,6 +182,15 @@ actor E5EmbeddingService {
     /// coalesces concurrent callers. `onProgress` reports the one-time download.
     func prewarm(onProgress: (@Sendable (DownloadProgress) -> Void)? = nil) async throws {
         _ = try await ensureModel(onProgress: onProgress)
+        scheduleIdleUnload()
+    }
+
+    /// Download the bundle if it isn't on disk yet, without keeping the model
+    /// in memory: if a download was needed, the model loaded to verify it is
+    /// dropped after the idle delay like any other use.
+    func downloadIfNeeded() async throws {
+        guard !Self.isDownloaded() else { return }
+        try await prewarm()
     }
 
     /// Encode `text` into a 384-d unit-norm embedding.
@@ -206,7 +222,27 @@ actor E5EmbeddingService {
         let norm = vector.reduce(0) { $0 + $1 * $1 }.squareRoot()
         guard norm.isFinite, norm > 0 else { throw ServiceError.badOutput }
         for i in vector.indices { vector[i] /= norm }
+        scheduleIdleUnload()
         return vector
+    }
+
+    /// (Re)start the idle countdown; each use pushes the unload back.
+    private func scheduleIdleUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.idleUnloadAfter)
+            guard !Task.isCancelled else { return }
+            await self?.unloadIfIdle()
+        }
+    }
+
+    /// An `encode` already in flight keeps its own reference to the model, so
+    /// dropping ours here never pulls it out from under a caller.
+    private func unloadIfIdle() {
+        guard loaded != nil, loadTask == nil else { return }
+        loaded = nil
+        idleUnloadTask = nil
+        Self.log.notice("e5 unloaded after idle")
     }
 
     #if DEBUG
@@ -266,6 +302,9 @@ actor E5EmbeddingService {
             loadTask = nil
             lastFailure = nil
             progressObservers.removeAll()
+            // Armed here, not only after a successful encode, so a load whose
+            // first use throws is still dropped when idle.
+            scheduleIdleUnload()
             return box
         } catch {
             loadTask = nil
@@ -292,7 +331,7 @@ actor E5EmbeddingService {
         let padID = tokenizer.convertTokenToId("<pad>") ?? 1
         let eosID = tokenizer.eosTokenId ?? 2
         let elapsed = Date().timeIntervalSince(started)
-        log.info("e5 ready elapsed=\(elapsed, format: .fixed(precision: 2), privacy: .public)s")
+        log.notice("e5 ready elapsed=\(elapsed, format: .fixed(precision: 2), privacy: .public)s")
         return LoadedModel(model: model, tokenizer: tokenizer, padID: padID, eosID: eosID)
     }
 

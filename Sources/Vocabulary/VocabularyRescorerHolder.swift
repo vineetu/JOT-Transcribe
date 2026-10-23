@@ -374,6 +374,16 @@ public actor VocabularyRescorerHolder {
         vocabulary: CustomVocabularyContext,
         totalSamples: Int
     ) -> SpotPayload {
+        makeSpotPayload(detections: spotResult.detections, vocabulary: vocabulary, totalSamples: totalSamples)
+    }
+
+    /// Detections-only form, for the streaming spotter (which never builds a
+    /// `SpotKeywordsResult` — that would mean holding every log-prob).
+    nonisolated static func makeSpotPayload(
+        detections spotDetections: [CtcKeywordSpotter.KeywordDetection],
+        vocabulary: CustomVocabularyContext,
+        totalSamples: Int
+    ) -> SpotPayload {
         var termAliasMap: [String: [String]] = [:]
         for t in vocabulary.terms {
             termAliasMap[t.text.lowercased(), default: []] += (t.aliases ?? [])
@@ -386,7 +396,7 @@ public actor VocabularyRescorerHolder {
         // `VocabularyGate.acousticScoreFloor` (−1.8), and this spotter's scores
         // run −6 to −11, so the ramp never fires here — detections get the flat
         // 0.45 ceiling like any other.
-        let detections: [VocabularyGate.Detection] = spotResult.detections.map { d in
+        let detections: [VocabularyGate.Detection] = spotDetections.map { d in
             VocabularyGate.Detection(
                 term: d.term.text,
                 aliases: termAliasMap[d.term.text.lowercased()] ?? (d.term.aliases ?? []),

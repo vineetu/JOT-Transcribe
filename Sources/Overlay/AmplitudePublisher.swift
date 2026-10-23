@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import os
 
 @MainActor
 public final class AmplitudePublisher: ObservableObject {
@@ -18,7 +19,31 @@ public final class AmplitudePublisher: ObservableObject {
     }
 
     func reset() {
+        _ = inbox.drain()
         history = Array(repeating: 0, count: 24)
+    }
+
+    /// Levels posted from the audio render thread, applied to `history` in
+    /// one batch at most ~30 times a second. The render callback runs ~90
+    /// times a second; spawning a main-actor Task and republishing `history`
+    /// for each one re-rendered the pill at that rate. Same slots, same
+    /// waveform — just fewer redraws and no allocation per callback.
+    nonisolated let inbox = LevelInbox()
+
+    /// Real-time safe apart from the occasional main-queue hop (one per
+    /// batch). Callable from any thread.
+    nonisolated func post(rms: Float) {
+        guard inbox.push(rms) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(33)) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let levels = self.inbox.drain()
+                guard !levels.isEmpty else { return }
+                var next = self.history
+                for level in levels { next.removeFirst(); next.append(min(max(level, 0), 1)) }
+                self.history = next
+            }
+        }
     }
 
     nonisolated static func rms(from buffer: AVAudioPCMBuffer) -> Float {
@@ -41,5 +66,42 @@ public final class AmplitudePublisher: ObservableObject {
         // visibly instead of flatlining near the midline.
         let normalized = (dbfs + 50) / 35
         return min(max(normalized, 0), 1)
+    }
+}
+
+/// Lock-guarded hand-off of meter levels from the render thread. Holds at
+/// most `capacity` pending levels (older ones are dropped — the waveform
+/// only shows the last 24 anyway). Storage is preallocated.
+final class LevelInbox: @unchecked Sendable {
+    private static let capacity = 24
+    private let lock = OSAllocatedUnfairLock()
+    private var pending = [Float](repeating: 0, count: LevelInbox.capacity)
+    private var count = 0
+    private var start = 0
+    private var drainScheduled = false
+
+    /// Returns true when the caller should schedule a drain.
+    func push(_ level: Float) -> Bool {
+        lock.withLock {
+            if count == Self.capacity {
+                start = (start + 1) % Self.capacity
+                count -= 1
+            }
+            pending[(start + count) % Self.capacity] = level
+            count += 1
+            if drainScheduled { return false }
+            drainScheduled = true
+            return true
+        }
+    }
+
+    func drain() -> [Float] {
+        lock.withLock {
+            let out = (0..<count).map { pending[(start + $0) % Self.capacity] }
+            count = 0
+            start = 0
+            drainScheduled = false
+            return out
+        }
     }
 }

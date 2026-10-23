@@ -61,6 +61,70 @@ enum AudioFormat {
         AVEncoderBitRateKey: 16_000,
     ]
 
+    /// Decodes `file` as 16 kHz mono Float32 a few seconds at a time and
+    /// hands each block to `body` (the buffer is reused — copy what you
+    /// keep). An hour of 48 kHz stereo is ~1.4 GB as Float32, so a long
+    /// source is never decoded whole. The converter is drained with
+    /// `.endOfStream`, so the resampler's tail is included.
+    static func readMono16kBlocks(
+        from file: AVAudioFile,
+        _ body: (AVAudioPCMBuffer) throws -> Void
+    ) throws {
+        let format = file.processingFormat
+        let blockFrames = AVAudioFrameCount(max(format.sampleRate, 1) * 4)
+        guard let inBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: blockFrames) else {
+            throw NSError(domain: "Jot.AudioFormat", code: -1)
+        }
+        if format.sampleRate == sampleRate,
+           format.channelCount == channelCount,
+           format.commonFormat == .pcmFormatFloat32,
+           !format.isInterleaved {
+            while file.framePosition < file.length {
+                try file.read(into: inBuffer, frameCount: blockFrames)
+                guard inBuffer.frameLength > 0 else { break }
+                try body(inBuffer)
+            }
+            return
+        }
+        guard let converter = AVAudioConverter(from: format, to: target) else {
+            throw NSError(domain: "Jot.AudioFormat", code: -2)
+        }
+        let outCapacity = AVAudioFrameCount(Double(blockFrames) * sampleRate / format.sampleRate + 1024)
+        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: outCapacity) else {
+            throw NSError(domain: "Jot.AudioFormat", code: -3)
+        }
+        var readError: Error?
+        while true {
+            outBuffer.frameLength = 0
+            var convertError: NSError?
+            let status = converter.convert(to: outBuffer, error: &convertError) { _, inputStatus in
+                guard readError == nil, file.framePosition < file.length else {
+                    inputStatus.pointee = .endOfStream
+                    return nil
+                }
+                do {
+                    try file.read(into: inBuffer, frameCount: blockFrames)
+                } catch {
+                    readError = error
+                    inputStatus.pointee = .endOfStream
+                    return nil
+                }
+                guard inBuffer.frameLength > 0 else {
+                    inputStatus.pointee = .endOfStream
+                    return nil
+                }
+                inputStatus.pointee = .haveData
+                return inBuffer
+            }
+            if let readError { throw readError }
+            if status == .error {
+                throw convertError ?? NSError(domain: "Jot.AudioFormat", code: -4)
+            }
+            if outBuffer.frameLength > 0 { try body(outBuffer) }
+            if status == .endOfStream { return }
+        }
+    }
+
     /// Best-effort duration (seconds) of an audio file at `url`, computed via
     /// `AVAudioFile`. Returns 0 on any read failure (corrupt/missing file).
     /// Shared by the "never lose audio" safety net

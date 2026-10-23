@@ -42,10 +42,10 @@ enum DebugSmoke {
             try await Task.sleep(nanoseconds: 3 * 1_000_000_000)
             let recording = try await capture.stop()
 
-            print("[DebugSmoke] captured \(recording.samples.count) samples (\(String(format: "%.2f", recording.duration))s) → \(recording.fileURL.path)")
+            print("[DebugSmoke] captured \(recording.audio.count) samples (\(String(format: "%.2f", recording.duration))s) → \(recording.fileURL.path)")
 
             print("[DebugSmoke] transcribing…")
-            let result = try await transcriber.transcribe(recording.samples, recordsProvenance: false)
+            let result = try await transcriber.transcribe(recording.audio, recordsProvenance: false)
             print("[DebugSmoke] transcript: \(result.text)")
             print("[DebugSmoke] raw: \(result.rawText)")
             print("[DebugSmoke] duration: \(result.duration)s processingTime: \(result.processingTime)s confidence: \(result.confidence)")

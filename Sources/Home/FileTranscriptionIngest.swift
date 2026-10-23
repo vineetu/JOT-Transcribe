@@ -1169,48 +1169,7 @@ final class FileTranscriptionIngest: ObservableObject {
     /// long file doesn't hitch the UI.
     private nonisolated static func transcode(source: URL, to destination: URL) throws {
         let file = try AVAudioFile(forReading: source)
-        let processingFormat = file.processingFormat
-        let frameCount = AVAudioFrameCount(file.length)
-        guard frameCount > 0 else { throw IngestError.emptySourceAudio }
-
-        guard let inBuffer = AVAudioPCMBuffer(pcmFormat: processingFormat, frameCapacity: frameCount) else {
-            throw IngestError.transcodeFailed
-        }
-        try file.read(into: inBuffer)
-
-        let mono16k: AVAudioPCMBuffer
-        if processingFormat.sampleRate == AudioFormat.sampleRate,
-           processingFormat.channelCount == AudioFormat.channelCount,
-           processingFormat.commonFormat == .pcmFormatFloat32,
-           !processingFormat.isInterleaved {
-            mono16k = inBuffer
-        } else {
-            guard let converter = AVAudioConverter(from: processingFormat, to: AudioFormat.target) else {
-                throw IngestError.transcodeFailed
-            }
-            let ratio = AudioFormat.sampleRate / processingFormat.sampleRate
-            let outCapacity = AVAudioFrameCount(Double(inBuffer.frameLength) * ratio + 1024)
-            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: AudioFormat.target, frameCapacity: outCapacity) else {
-                throw IngestError.transcodeFailed
-            }
-
-            var supplied = false
-            var convertError: NSError?
-            let status = converter.convert(to: outBuffer, error: &convertError) { _, inputStatus in
-                if supplied {
-                    inputStatus.pointee = .noDataNow
-                    return nil
-                }
-                supplied = true
-                inputStatus.pointee = .haveData
-                return inBuffer
-            }
-            guard status != .error else {
-                if let convertError { throw IngestError.transcode(convertError) }
-                throw IngestError.transcodeFailed
-            }
-            mono16k = outBuffer
-        }
+        guard file.length > 0 else { throw IngestError.emptySourceAudio }
 
         // Ensure the library's Recordings/ directory exists — unlike the mic
         // path (`AudioCapture.start` creates it), nothing on the file path
@@ -1227,6 +1186,14 @@ final class FileTranscriptionIngest: ObservableObject {
             commonFormat: .pcmFormatFloat32,
             interleaved: false
         )
-        try outFile.write(from: mono16k)
+        // Converted and written a few seconds at a time — never the whole
+        // source in memory.
+        do {
+            try AudioFormat.readMono16kBlocks(from: file) { block in
+                try outFile.write(from: block)
+            }
+        } catch {
+            throw IngestError.transcode(error as NSError)
+        }
     }
 }

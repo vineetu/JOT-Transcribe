@@ -200,6 +200,9 @@ final class PillViewModel: ObservableObject {
     private var recordingStartedAt: Date?
     private var tickTimer: Timer?
     private var dismissTask: Task<Void, Never>?
+    /// The fallback notice waiting for the success pill to finish. Cancelled
+    /// when a new recording starts — the notice belongs to the finished one.
+    private var pendingNoticeTask: Task<Void, Never>?
 
     /// Cached latest streaming partial. Read by `tick()` to preserve
     /// the partial across the 0.5 s timer-driven state rebuilds —
@@ -288,8 +291,14 @@ final class PillViewModel: ObservableObject {
                 // dismiss timer before we replace the state. Without
                 // this, the notice would steal the linger on a fresh
                 // success.
-                Task { @MainActor [weak self] in
+                // Held so a recording that starts during the wait can cancel
+                // it — otherwise the late notice would replace the new
+                // recording pill and then hide it mid-recording.
+                self.pendingNoticeTask?.cancel()
+                self.pendingNoticeTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: UInt64(Self.successLinger * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    self?.pendingNoticeTask = nil
                     self?.showNotice(notice)
                 }
             }
@@ -449,6 +458,7 @@ final class PillViewModel: ObservableObject {
             // surface — we deliberately do NOT fire the held paste, to avoid a
             // late async paste landing in the new focus / stomping this pill.
             abandonPendingAsk()
+            cancelPendingNotice()
             isRewriteVoiceCapture = false
             recordingStartedAt = startedAt
             transition(to: .recording(elapsed: Date().timeIntervalSince(startedAt), streamingPartial: latestPartial))
@@ -480,6 +490,7 @@ final class PillViewModel: ObservableObject {
         case .capturing:
             break
         case .recording(let startedAt):
+            cancelPendingNotice()
             isRewriteVoiceCapture = true
             recordingStartedAt = startedAt
             // The typed panel is the whole interface for a Rewrite capture:
@@ -585,7 +596,10 @@ final class PillViewModel: ObservableObject {
 
     private func tick() {
         guard let started = recordingStartedAt else { return }
-        let elapsed = Date().timeIntervalSince(started)
+        // Whole seconds: the pill only shows mm:ss, so a fractional value
+        // would republish (and redraw the pill) on every 0.5 s tick for no
+        // visible change.
+        let elapsed = Date().timeIntervalSince(started).rounded(.down)
         if case .recording = state {
             // Preserve the cached streaming partial across rebuilds.
             // Without this, the 0.5 s tick clears the partial text
@@ -624,12 +638,24 @@ final class PillViewModel: ObservableObject {
     func showNotice(_ message: String) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if case .error = state { return }
-        // Slice D: never stomp a live ask — the held paste must resolve first.
+        // Only over an idle or finished pill — never over a real failure, a
+        // live ask (its held paste must resolve first), or work in progress.
+        switch state {
+        case .hidden, .success, .notice, .savedToRecents:
+            break
+        case .recording, .transcribing, .condensing, .rewriting, .transforming,
+             .askCorrection, .error, .holdProgress:
+            return
+        }
         if isAwaitingAskCorrection { return }
         stopTick()
         transition(to: .notice(message: trimmed))
         scheduleDismiss(after: Self.successLinger)
+    }
+
+    private func cancelPendingNotice() {
+        pendingNoticeTask?.cancel()
+        pendingNoticeTask = nil
     }
 
     /// v1.14: surface the post-Esc / post-pill-click affordance. Renders

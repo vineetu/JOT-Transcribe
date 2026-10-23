@@ -383,7 +383,7 @@ private final class DictationReplayRunner {
         out["finalPathReason"] = probe.reason ?? NSNull()
         out["finishFailure"] = probe.finishFailure ?? NSNull()
         out["audioSeconds"] = result.recording.duration
-        out["sampleCount"] = result.recording.samples.count
+        out["sampleCount"] = capture.lastStoppedSamples.count
         out["watchdogBudgetSeconds"] = VoiceInputPipeline.transcribeWatchdogSeconds(forAudioDuration: result.recording.duration)
         out["partialCount"] = partialCount
         out["firstPartialAfterStartSeconds"] = firstPartialAt.map { $0.timeIntervalSince(started) } ?? NSNull()
@@ -404,9 +404,9 @@ private final class DictationReplayRunner {
         do {
             let ref: TranscriptionResult
             if let dual = holder.transcriber as? DualPipelineTranscriber {
-                ref = try await dual.transcribeDetachedSamples(result.recording.samples)
+                ref = try await dual.transcribeDetachedSamples(capture.lastStoppedSamples)
             } else {
-                ref = try await holder.transcriber.transcribe(result.recording.samples, recordsProvenance: false)
+                ref = try await holder.transcriber.transcribe(capture.lastStoppedSamples, recordsProvenance: false)
             }
             out["referenceSeconds"] = Date().timeIntervalSince(refStart)
             out["referenceText"] = ref.text

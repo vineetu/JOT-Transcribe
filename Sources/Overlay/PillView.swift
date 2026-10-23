@@ -519,9 +519,12 @@ private struct RecordingContent: View {
     /// Empty / whitespace-only partials behave as "no partial yet". The
     /// dot + amplitude bar are visible in either case; the middle text
     /// slot just stays empty until the first non-blank partial lands.
+    /// Only the tail: the compact pill shows the latest words, and laying
+    /// out a long session's full transcript on every partial costs CPU for
+    /// text that is truncated away anyway.
     private var trimmedPartial: String? {
         guard let text = streamingPartial else { return nil }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = text.suffix(400).trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
@@ -562,7 +565,9 @@ private struct RecordingContent: View {
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.9))
                 .monospacedDigit()
-                .contentTransition(.numericText())
+                // No `.contentTransition(.numericText())`: its per-tick digit roll
+                // renders glyphs at in-between scales that CoreGraphics caches and
+                // never frees (~0.7 MB/s for the whole recording).
             AppLabel()
         }
         .transition(.opacity.animation(.easeOut(duration: 0.14)))
@@ -599,7 +604,7 @@ private struct ExpandedRecordingContent: View {
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.9))
                     .monospacedDigit()
-                    .contentTransition(.numericText())
+                    // No numericText transition — see RecordingContent.
                 AppLabel()
             }
             .padding(.horizontal, 14)

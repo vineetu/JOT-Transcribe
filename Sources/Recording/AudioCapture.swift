@@ -324,11 +324,11 @@ public actor AudioCapture: AudioCapturing {
         // can hang on a removed device (rtaudio issue #194). If teardown
         // wedges, we still hand back whatever the writer queue accepted.
         let captured = writerQueue.sync {
-            let snapshot = context.queueState.samples
+            let audio = context.queueState.spool?.finish() ?? CapturedSamples([])
             context.queueState.audioFile = nil
             context.queueState.converter = nil
-            context.queueState.samples.removeAll(keepingCapacity: false)
-            return snapshot
+            context.queueState.spool = nil
+            return audio
         }
 
         let outcome = AudioCapture.boundedAUHALTeardown(
@@ -356,7 +356,7 @@ public actor AudioCapture: AudioCapturing {
         }
 
         return AudioRecording(
-            samples: captured,
+            audio: captured,
             fileURL: url,
             duration: TimeInterval(captured.count) / AudioFormat.sampleRate,
             createdAt: startedAt
@@ -384,7 +384,7 @@ public actor AudioCapture: AudioCapturing {
             writerQueue.sync {
                 context.queueState.audioFile = nil
                 context.queueState.converter = nil
-                context.queueState.samples.removeAll(keepingCapacity: false)
+                context.queueState.spool = nil
             }
         }
 
@@ -421,7 +421,7 @@ public actor AudioCapture: AudioCapturing {
         writerQueue.sync {
             setup.ctx.queueState.audioFile = nil
             setup.ctx.queueState.converter = nil
-            setup.ctx.queueState.samples.removeAll(keepingCapacity: false)
+            setup.ctx.queueState.spool = nil
         }
         let outcome = AudioCapture.boundedAUHALTeardown(
             unit: setup.unit,
@@ -1055,7 +1055,10 @@ public actor AudioCapture: AudioCapturing {
 
 /// Touched only by blocks dispatched onto `writerQueue`.
 fileprivate final class QueueState: @unchecked Sendable {
-    var samples: [Float] = []
+    /// The session's 16 kHz audio, spooled to a temp file rather than held
+    /// in memory (see `CapturedSamplesSpool`). `nil` once handed off or
+    /// discarded.
+    var spool: CapturedSamplesSpool? = CapturedSamplesSpool()
     var audioFile: AVAudioFile?
     var converter: AVAudioConverter?
     /// Optional fan-out sink invoked under the writer queue with each
@@ -1200,7 +1203,7 @@ fileprivate final class SetupAttempt: @unchecked Sendable {
             writerQueue.sync {
                 context.queueState.audioFile = nil
                 context.queueState.converter = nil
-                context.queueState.samples.removeAll(keepingCapacity: false)
+                context.queueState.spool = nil
             }
             ctx = nil
         } else {
@@ -1339,10 +1342,7 @@ private func audioCaptureAUHALInputCallback(
         memcpy(dst, bytes, byteCount)
     }
 
-    let level = AmplitudePublisher.rms(from: scratch)
-    Task { @MainActor [weak publisher = ctx.amplitudePublisher] in
-        publisher?.append(rms: level)
-    }
+    ctx.amplitudePublisher?.post(rms: AmplitudePublisher.rms(from: scratch))
 
     // Backpressure check.
     let outstanding = ctx.outstandingLock.withLock { $0 }
@@ -1426,7 +1426,7 @@ private func convertAndWrite(
     guard frameCount > 0, let channelData = outBuffer.floatChannelData else { return }
 
     let channelPtr = channelData[0]
-    queueState.samples.append(contentsOf: UnsafeBufferPointer(start: channelPtr, count: frameCount))
+    queueState.spool?.append(UnsafeBufferPointer(start: channelPtr, count: frameCount))
 
     // Fan out a copy of the converted samples to the optional streaming
     // sink. The copy is cheap (≤ 64 KB at 16 kHz mono float for the

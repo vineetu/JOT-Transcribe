@@ -124,6 +124,12 @@ final class FileAudioCapture: AudioCapturing, @unchecked Sendable {
 
     var stats: Stats { lock.withLock { lastStats } }
 
+    /// The samples the last `stop()` delivered. The pipeline drops them from
+    /// the recording it hands back (they're only needed for the decode), so
+    /// the harness's sample count and reference decode read them from here.
+    private var lastSamples: [Float] = []
+    var lastStoppedSamples: [Float] { lock.withLock { lastSamples } }
+
     /// Resolves once every callback of the current session has been handed to
     /// the writer queue (the "speaker stopped talking at end of file" moment).
     func waitUntilExhausted() async {
@@ -196,6 +202,7 @@ final class FileAudioCapture: AudioCapturing, @unchecked Sendable {
             return snapshot
         }
         finish(session)
+        lock.withLock { lastSamples = captured }
         return AudioRecording(
             samples: captured,
             fileURL: session.fileURL,

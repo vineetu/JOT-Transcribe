@@ -180,11 +180,13 @@ private struct PagedRecordingsList: View {
         } else {
             rewriteItems = rewritesPool.compactMap { s in
                 if needle.isEmpty { return .rewrite(s) }
-                if s.title.lowercased().contains(needle)
-                    || s.selectionText.lowercased().contains(needle)
-                    || s.instructionText.lowercased().contains(needle)
-                    || s.output.lowercased().contains(needle)
-                    || (s.modelUsed?.lowercased().contains(needle) ?? false) {
+                // Case-insensitive like the recording branch (lowercasing only
+                // the haystack missed any query with a capital letter).
+                if s.title.range(of: needle, options: .caseInsensitive) != nil
+                    || s.selectionText.range(of: needle, options: .caseInsensitive) != nil
+                    || s.instructionText.range(of: needle, options: .caseInsensitive) != nil
+                    || s.output.range(of: needle, options: .caseInsensitive) != nil
+                    || s.modelUsed?.range(of: needle, options: .caseInsensitive) != nil {
                     return .rewrite(s)
                 }
                 return nil

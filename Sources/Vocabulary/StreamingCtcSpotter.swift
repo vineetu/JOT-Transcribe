@@ -36,10 +36,27 @@ final class StreamingCtcSpotter: @unchecked Sendable {
     private var consumerTask: Task<Void, Never>?
 
     // Consumer-owned state (only touched inside `consumerTask`).
+    /// Audio not yet covered by a processed chunk: samples from `bufferStart`
+    /// on. Older audio is dropped — a chunk never reaches back before
+    /// `nextChunkStart` — so this stays ~15 s instead of the whole session.
     private var buffer: [Float] = []
+    private var bufferStart = 0
+    private var totalSamples = 0
     private var nextChunkStart = 0
+    /// Log-probs not yet handed to `wordSpot`: only the trailing overlap,
+    /// which the next chunk's log-sum-exp merge may still revise. Everything
+    /// before it is final and consumed immediately, so the session's log-probs
+    /// are never held in full.
     private var accumulated: [[Float]] = []
+    private var hasProcessedChunk = false
     private var frameDuration: Double = 0
+    private var wordSpot: StreamingCtcWordSpot
+    #if DEBUG
+    /// `JOT_CTC_VERIFY=1`: also keep every final frame and check the streamed
+    /// detections against FluidAudio's one-shot search at `finish()`.
+    private let verify = ProcessInfo.processInfo.environment["JOT_CTC_VERIFY"] == "1"
+    private var verifyFrames: [[Float]] = []
+    #endif
     /// True if any chunk inference threw — finish() then falls back to a clean
     /// one-shot so a streaming bug can never corrupt detections.
     private var failed = false
@@ -47,6 +64,7 @@ final class StreamingCtcSpotter: @unchecked Sendable {
     init(spotter: CtcKeywordSpotter, vocabulary: CustomVocabularyContext) {
         self.spotter = spotter
         self.vocabulary = vocabulary
+        self.wordSpot = StreamingCtcWordSpot(vocabulary: vocabulary)
     }
 
     /// Begin consuming. Call once before the first `enqueue`.
@@ -80,10 +98,10 @@ final class StreamingCtcSpotter: @unchecked Sendable {
         // Final chunk: [nextChunkStart, end] — mirrors computeLogProbsChunked's
         // terminating chunk (end >= total). Skip only if the last full chunk
         // already reached the end.
-        if nextChunkStart < buffer.count {
-            let tail = Array(buffer[nextChunkStart..<buffer.count])
+        if nextChunkStart < totalSamples {
+            let tail = Array(buffer[(nextChunkStart - bufferStart)...])
             do {
-                try await processChunk(tail, isFirst: accumulated.isEmpty)
+                try await processChunk(tail)
             } catch {
                 await log.warn(
                     component: "StreamingCtcSpotter",
@@ -92,25 +110,48 @@ final class StreamingCtcSpotter: @unchecked Sendable {
                 return nil
             }
         }
+        buffer = []
+        // Nothing follows, so the held overlap frames are final too.
+        consumeFinalFrames(keeping: 0)
 
-        guard !accumulated.isEmpty, frameDuration > 0 else {
+        guard wordSpot.frameCount > 0, frameDuration > 0 else {
             // No usable frames (e.g. empty/too-short audio) — treat as no
             // detections rather than forcing a redundant one-shot.
             return VocabularyRescorerHolder.SpotPayload(
                 detections: [],
-                totalAudioDuration: TimeInterval(buffer.count) / 16_000)
+                totalAudioDuration: TimeInterval(totalSamples) / 16_000)
         }
 
-        let result = spotter.spotKeywordsFromLogProbs(
-            logProbs: accumulated,
+        let detections = wordSpot.finish(frameDuration: frameDuration)
+        #if DEBUG
+        if verify { await verifyAgainstOneShot(detections) }
+        #endif
+        return VocabularyRescorerHolder.makeSpotPayload(
+            detections: detections,
+            vocabulary: vocabulary,
+            totalSamples: totalSamples)
+    }
+
+    #if DEBUG
+    private func verifyAgainstOneShot(_ streamed: [CtcKeywordSpotter.KeywordDetection]) async {
+        let oneShot = spotter.spotKeywordsFromLogProbs(
+            logProbs: verifyFrames,
             frameDuration: frameDuration,
             customVocabulary: vocabulary,
-            minScore: nil)
-        return VocabularyRescorerHolder.makeSpotPayload(
-            spotResult: result,
-            vocabulary: vocabulary,
-            totalSamples: buffer.count)
+            minScore: nil
+        ).detections
+        func key(_ d: CtcKeywordSpotter.KeywordDetection) -> String {
+            "\(d.term.text)|\(d.score.bitPattern)|\(d.startFrame)|\(d.endFrame)|\(d.totalFrames)"
+        }
+        let match = streamed.map(key) == oneShot.map(key)
+        await log.info(
+            component: "StreamingCtcSpotter",
+            message: match ? "verify: streamed == one-shot" : "verify: MISMATCH",
+            context: ["streamed": "\(streamed.count)", "oneShot": "\(oneShot.count)",
+                      "frames": "\(verifyFrames.count)"])
+        assert(match, "streamed CTC detections differ from the one-shot search")
     }
+    #endif
 
     func cancel() {
         box.finish()
@@ -123,13 +164,15 @@ final class StreamingCtcSpotter: @unchecked Sendable {
     private func ingest(_ samples: [Float]) async {
         guard !failed else { return }
         buffer.append(contentsOf: samples)
+        totalSamples += samples.count
         // Process every full, NON-final chunk that's now available. A chunk is
         // safe to process the moment `chunkSize` samples past its start exist;
         // the terminating (possibly-partial) chunk is handled in `finish()`.
-        while buffer.count >= nextChunkStart + Self.chunkSize {
-            let chunk = Array(buffer[nextChunkStart..<(nextChunkStart + Self.chunkSize)])
+        while totalSamples >= nextChunkStart + Self.chunkSize {
+            let from = nextChunkStart - bufferStart
+            let chunk = Array(buffer[from..<(from + Self.chunkSize)])
             do {
-                try await processChunk(chunk, isFirst: accumulated.isEmpty)
+                try await processChunk(chunk)
             } catch {
                 failed = true
                 await log.warn(
@@ -139,25 +182,48 @@ final class StreamingCtcSpotter: @unchecked Sendable {
                 return
             }
             nextChunkStart += Self.stride
+            // No later chunk starts before `nextChunkStart`.
+            buffer.removeFirst(nextChunkStart - bufferStart)
+            bufferStart = nextChunkStart
         }
+    }
+
+    private var overlapFrames: Int {
+        frameDuration > 0 ? Int(Double(Self.overlapSamples) / 16_000 / frameDuration) : 0
+    }
+
+    /// Hand every frame the next chunk can no longer revise to the search,
+    /// keeping the trailing `keeping` frames (the overlap the next merge reads).
+    private func consumeFinalFrames(keeping: Int) {
+        let finalCount = max(0, accumulated.count - keeping)
+        guard finalCount > 0 else { return }
+        for frame in accumulated[..<finalCount] {
+            wordSpot.consume(frame: frame)
+            #if DEBUG
+            if verify { verifyFrames.append(frame) }
+            #endif
+        }
+        accumulated.removeFirst(finalCount)
     }
 
     /// Run one chunk through the spotter for its log-probs and merge into the
     /// accumulator with FluidAudio's overlap log-sum-exp average.
-    private func processChunk(_ chunk: [Float], isFirst: Bool) async throws {
+    private func processChunk(_ chunk: [Float]) async throws {
         let r = try await spotter.spotKeywordsWithLogProbs(
             audioSamples: chunk, customVocabulary: vocabulary, minScore: nil)
         let logProbs = r.logProbs
         guard !logProbs.isEmpty else { return }
         if frameDuration == 0 { frameDuration = r.frameDuration }
+        defer {
+            hasProcessedChunk = true
+            consumeFinalFrames(keeping: overlapFrames)
+        }
 
-        if isFirst || accumulated.isEmpty {
+        if !hasProcessedChunk || accumulated.isEmpty {
             accumulated.append(contentsOf: logProbs)
             return
         }
-        let overlapFrames = frameDuration > 0
-            ? Int(Double(Self.overlapSamples) / 16_000 / frameDuration) : 0
-        let overlapCount = min(overlapFrames, accumulated.count, logProbs.count)
+        let overlapCount = min(self.overlapFrames, accumulated.count, logProbs.count)
         if overlapCount > 0 {
             let base = accumulated.count - overlapCount
             for i in 0..<overlapCount {

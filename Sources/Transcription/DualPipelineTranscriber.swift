@@ -230,7 +230,27 @@ final class DualPipelineTranscriber: Transcribing, @unchecked Sendable {
             return try await batch.transcribe(samples, recordsProvenance: recordsProvenance)
         case .nemotron(let nemotron):
             return try await nemotronTranscribe(
-                samples,
+                CapturedSamples(samples),
+                engine: nemotron,
+                recordsProvenance: recordsProvenance,
+                consumeStreamedPayload: true
+            )
+        }
+    }
+
+    /// Live-capture variant: on the Nemotron streamed path the final text and
+    /// vocab payload already exist, so the (spooled) audio is only read back
+    /// if a fallback needs it.
+    func transcribe(
+        _ audio: CapturedSamples,
+        recordsProvenance: Bool
+    ) async throws -> TranscriptionResult {
+        switch finalEngine {
+        case .batch(let batch):
+            return try await batch.transcribe(audio.load(), recordsProvenance: recordsProvenance)
+        case .nemotron(let nemotron):
+            return try await nemotronTranscribe(
+                audio,
                 engine: nemotron,
                 recordsProvenance: recordsProvenance,
                 consumeStreamedPayload: true
@@ -246,12 +266,12 @@ final class DualPipelineTranscriber: Transcribing, @unchecked Sendable {
     /// return or gate against someone else's dictation) — imports always run
     /// the one-shot decode and spot over their own samples.
     private func nemotronTranscribe(
-        _ samples: [Float],
+        _ audio: CapturedSamples,
         engine nemotron: any NemotronStreamingEngine,
         recordsProvenance: Bool,
         consumeStreamedPayload: Bool
     ) async throws -> TranscriptionResult {
-        guard samples.count >= Int(AudioFormat.sampleRate) else {
+        guard audio.count >= Int(AudioFormat.sampleRate) else {
             // A sub-1s dictation aborts here BEFORE `nemotronResult` would
             // consume the streamed vocab payload the recorder stop just
             // set — take (and drop) it now, or it dangles and the NEXT
@@ -296,13 +316,13 @@ final class DualPipelineTranscriber: Transcribing, @unchecked Sendable {
         let raw: String
         let tokenTimings: [EngineTokenTiming]
         let processingTime: TimeInterval
-        if consumeStreamedPayload, let streamed = takeStreamedFinal(sampleCount: samples.count) {
+        if consumeStreamedPayload, let streamed = takeStreamedFinal(sampleCount: audio.count) {
             raw = streamed.streamed.text
             tokenTimings = streamed.streamed.tokenTimings
             processingTime = streamed.flushSeconds
         } else {
             let started = Date()
-            let decode = try await nemotron.transcribeOneShotWithTimings(samples)
+            let decode = try await nemotron.transcribeOneShotWithTimings(audio.load())
             raw = decode.text
             tokenTimings = decode.tokenTimings
             processingTime = Date().timeIntervalSince(started)
@@ -310,7 +330,7 @@ final class DualPipelineTranscriber: Transcribing, @unchecked Sendable {
         return await Self.nemotronResult(
             raw: raw,
             tokenTimings: tokenTimings,
-            samples: samples,
+            audio: audio,
             processingTime: processingTime,
             recordsProvenance: recordsProvenance,
             fillerLanguage: nemotronFillerLanguage,
@@ -345,7 +365,7 @@ final class DualPipelineTranscriber: Transcribing, @unchecked Sendable {
             return try await batch.transcribe(samples, recordsProvenance: false)
         case .nemotron(let nemotron):
             return try await nemotronTranscribe(
-                samples,
+                CapturedSamples(samples),
                 engine: nemotron,
                 recordsProvenance: false,
                 consumeStreamedPayload: false
@@ -378,7 +398,7 @@ final class DualPipelineTranscriber: Transcribing, @unchecked Sendable {
                 let file = try AVAudioFile(forReading: url)
                 let samples = try Transcriber.readMono16kFloat(file: file)
                 return try await nemotronTranscribe(
-                    samples,
+                    CapturedSamples(samples),
                     engine: nemotron,
                     recordsProvenance: recordsProvenance,
                     consumeStreamedPayload: false
@@ -572,14 +592,14 @@ final class DualPipelineTranscriber: Transcribing, @unchecked Sendable {
     private static func nemotronResult(
         raw: String,
         tokenTimings: [EngineTokenTiming],
-        samples: [Float],
+        audio: CapturedSamples,
         processingTime: TimeInterval,
         recordsProvenance: Bool,
         fillerLanguage: String?,
         gateLanguage: LanguageChoice?,
         consumeStreamedPayload: Bool
     ) async -> TranscriptionResult {
-        let duration = TimeInterval(samples.count) / AudioFormat.sampleRate
+        let duration = TimeInterval(audio.count) / AudioFormat.sampleRate
         let holder = VocabularyRescorerHolder.shared
 
         var text = raw
@@ -595,7 +615,7 @@ final class DualPipelineTranscriber: Transcribing, @unchecked Sendable {
             if consumeStreamedPayload, let streamed = await holder.takePendingStreamedPayload() {
                 payload = streamed
             } else {
-                payload = try await holder.spotDetections(audioSamples: samples)
+                payload = try await holder.spotDetections(audioSamples: audio.load())
             }
             if let payload {
                 let gateStart = Date()

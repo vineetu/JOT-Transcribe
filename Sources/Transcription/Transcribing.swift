@@ -37,6 +37,14 @@ protocol Transcribing: Sendable {
         recordsProvenance: Bool
     ) async throws -> TranscriptionResult
 
+    /// Same as `transcribe(_:recordsProvenance:)` for a live capture's
+    /// audio, which may be spooled on disk. Conformers that can finish
+    /// without the samples (Nemotron's streamed final) skip loading them.
+    func transcribe(
+        _ audio: CapturedSamples,
+        recordsProvenance: Bool
+    ) async throws -> TranscriptionResult
+
     /// Transcribe a WAV file at `url` (assumed canonical 16 kHz mono
     /// Float32 format). Used by Library's re-transcribe action and
     /// the Wizard's TestStep.
@@ -49,4 +57,13 @@ protocol Transcribing: Sendable {
     /// Async-getter form so actor conformers can satisfy from outside
     /// their isolation boundary.
     var isReady: Bool { get async }
+}
+
+extension Transcribing {
+    func transcribe(
+        _ audio: CapturedSamples,
+        recordsProvenance: Bool
+    ) async throws -> TranscriptionResult {
+        try await transcribe(audio.load(), recordsProvenance: recordsProvenance)
+    }
 }

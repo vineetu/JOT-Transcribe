@@ -369,7 +369,8 @@ final class VoiceInputPipeline {
         let recording: AudioRecording
         do {
             recording = try await capture.stop()
-            lastFinalizedRecording = (token: token, recording: recording)
+            // Readers only need the file on disk — don't pin the audio.
+            lastFinalizedRecording = (token: token, recording: recording.droppingSamples())
         } catch {
             await endStreamingSession(graceful: false)
             clearIfMatching(token)
@@ -399,7 +400,7 @@ final class VoiceInputPipeline {
         let output = try await transcribe(recording: recording, token: token)
         return StopAndTranscribeResult(
             text: output.text,
-            recording: recording,
+            recording: recording.droppingSamples(),
             partialDueToDisconnect: output.disconnected,
             corrections: output.corrections
         )
@@ -703,7 +704,7 @@ final class VoiceInputPipeline {
                     // during a real dictation's async transform window, so they
                     // must NOT touch it — see `Transcriber.transcribe`.
                     let result = try await transcriber.transcribe(
-                        recording.samples,
+                        recording.audio,
                         recordsProvenance: token.owner == .recorder
                     )
                     await MainActor.run {
@@ -741,7 +742,7 @@ final class VoiceInputPipeline {
                             return
                         }
                         self.phase = .idle
-                        resumeOnce(.failure(PipelineError.audioTooShort(recording)))
+                        resumeOnce(.failure(PipelineError.audioTooShort(recording.droppingSamples())))
                     }
                 } catch TranscriberError.busy {
                     await MainActor.run {

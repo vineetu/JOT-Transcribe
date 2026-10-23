@@ -423,7 +423,7 @@ struct GeneralPane: View {
             // a no-op here — the gate inside the indexer/controller stops all
             // further work; existing chunk rows are harmless and left in place.
             guard isOn else { return }
-            Task.detached(priority: .utility) { try? await E5EmbeddingService.shared.prewarm() }
+            Task.detached(priority: .utility) { try? await E5EmbeddingService.shared.downloadIfNeeded() }
             Task(priority: .background) { await RecordingIndexer.shared?.backfillMissing() }
         }
     }

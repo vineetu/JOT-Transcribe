@@ -86,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         // the Mac is silent right now and nothing on screen says why. Undo it
         // before anything else. No-op in the normal case.
         AudioTakeover.shared.restorePendingAfterCrash()
+        CapturedSamplesSpool.removeStaleFiles()
         // One-shot Advanced-mode migration (v1.13). Must run BEFORE any
         // SwiftUI scene materializes so `@AppStorage("jot.advanced.enabled")`
         // bindings in `AppSidebar` / `JotAppWindow` see the seeded value on
@@ -319,14 +320,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             Task { try? await VocabularyRescorerHolder.shared.prepare(vocabularyFileURL: vocabURL) }
         }
 
-        // Semantic search (default ON): warm the embedding model (downloading it
-        // if needed) and backfill any not-yet-indexed recordings at launch. The
+        // Semantic search (default ON): make sure the embedding model is on disk
+        // (it loads on first use and unloads when idle — not held from launch)
+        // and backfill any not-yet-indexed recordings at launch. The
         // Settings toggle's onChange only fires on an EDIT — it never fires when
         // the stored default already matches ON — so without this kick the
         // existing library is never indexed and search returns nothing until the
         // user manually toggles. backfillMissing() guards its own re-entrancy.
         if SemanticSearchSettings.isEnabled {
-            Task.detached(priority: .utility) { try? await E5EmbeddingService.shared.prewarm() }
+            Task.detached(priority: .utility) { try? await E5EmbeddingService.shared.downloadIfNeeded() }
             Task(priority: .background) { await RecordingIndexer.shared?.backfillMissing() }
         }
         // One-time: drop search chunks left behind by recordings deleted

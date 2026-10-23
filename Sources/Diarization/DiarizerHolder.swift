@@ -49,6 +49,15 @@ final class DiarizerHolder: ObservableObject {
 
     private var models: Nemotron3Models?
 
+    /// The model is dropped this long after its last run (or load), so one
+    /// "Detect speakers" doesn't keep it resident until quit. The next run
+    /// reloads it from the on-disk cache.
+    private static let idleUnloadAfter: Duration = .seconds(120)
+    private var idleUnloadTask: Task<Void, Never>?
+    /// Runs in flight. Each run holds its own reference to `models`, so an
+    /// unload can't break one — this just avoids reloading mid-burst.
+    private var activeRuns = 0
+
     /// The one in-flight load. Unstructured on purpose: a caller that gets
     /// cancelled (an import parked because the user started dictating) must
     /// not cancel the download under everyone else — that would purge the
@@ -170,7 +179,10 @@ final class DiarizerHolder: ObservableObject {
             let models = try await Nemotron3Models.loadFromHuggingFace(
                 config: Self.config,
                 cacheDirectory: cacheDirectory,
-                computeUnits: .all,
+                // Not `.all`: that splits the graph across ANE and GPU (82 ops
+                // on the GPU) and wakes the GPU every block. This keeps 99.6 %
+                // of the cost on the Neural Engine (MLComputePlan).
+                computeUnits: .cpuAndNeuralEngine,
                 progressHandler: { [weak self] progress in
                     Task { @MainActor in
                         guard let self, case .downloading = self.state else { return }
@@ -184,6 +196,7 @@ final class DiarizerHolder: ObservableObject {
             )
             self.models = models
             self.state = .ready
+            scheduleIdleUnload()
         } catch {
             self.state = .failed(message: error.localizedDescription)
             throw error
@@ -207,7 +220,15 @@ final class DiarizerHolder: ObservableObject {
         samples: [Float],
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> [DiarSegment] {
+        // The model may have been unloaded while idle; reload it from cache.
+        if models == nil { try await prepareIfNeeded() }
         guard let models else { throw DiarizerHolderError.notReady }
+        activeRuns += 1
+        idleUnloadTask?.cancel()
+        defer {
+            activeRuns -= 1
+            if activeRuns == 0 { scheduleIdleUnload() }
+        }
         let run = BlockRun(diarizer: Nemotron3Diarizer(config: Self.config, models: models))
         let blockSize = Int(Self.blockSeconds * 16_000)
 
@@ -240,6 +261,19 @@ final class DiarizerHolder: ObservableObject {
             frameCount: frameCount,
             numSpeakers: Self.config.numSpeakers
         )
+    }
+
+    private func scheduleIdleUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.idleUnloadAfter)
+            guard !Task.isCancelled, let self else { return }
+            guard self.activeRuns == 0, self.loadTask == nil, self.models != nil else { return }
+            self.models = nil
+            self.idleUnloadTask = nil
+            // Still on disk: Settings keeps showing it as downloaded.
+            self.state = .downloadedNotLoaded
+        }
     }
 
     /// One diarization run's `Nemotron3Diarizer` (a synchronous,

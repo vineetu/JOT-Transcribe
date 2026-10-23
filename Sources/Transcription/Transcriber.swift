@@ -735,93 +735,27 @@ public actor Transcriber: Transcribing {
     }
 
     /// Read `file` into `[Float]` at `AudioFormat.target`. Fast path when the
-    /// file already matches target format (which WAVs written by
-    /// `AudioCapture` always do); otherwise runs a one-shot converter.
+    /// file already matches target format; otherwise converts block-wise
+    /// (`AudioFormat.readMono16kBlocks`).
     ///
     /// Internal (not `private`) so `DualPipelineTranscriber.transcribeFile`'s
     /// multilingual-Nemotron branch can decode an imported file into the same
     /// canonical buffer without duplicating the converter logic.
     static func readMono16kFloat(file: AVAudioFile) throws -> [Float] {
-        let frameCount = AVAudioFrameCount(file.length)
-        guard frameCount > 0 else { return [] }
-
-        let processingFormat = file.processingFormat
-
-        if processingFormat.sampleRate == AudioFormat.sampleRate,
-           processingFormat.channelCount == AudioFormat.channelCount,
-           processingFormat.commonFormat == .pcmFormatFloat32,
-           !processingFormat.isInterleaved {
-            guard let buffer = AVAudioPCMBuffer(
-                pcmFormat: processingFormat,
-                frameCapacity: frameCount
-            ) else {
-                throw TranscriberError.fluidAudio(
-                    NSError(domain: "Jot.Transcriber", code: -1)
-                )
+        guard file.length > 0 else { return [] }
+        // Block-wise so the source is never held whole alongside the result.
+        var samples: [Float] = []
+        let ratio = AudioFormat.sampleRate / file.processingFormat.sampleRate
+        samples.reserveCapacity(Int(Double(file.length) * ratio) + 1024)
+        do {
+            try AudioFormat.readMono16kBlocks(from: file) { block in
+                guard let data = block.floatChannelData else { return }
+                samples.append(contentsOf: UnsafeBufferPointer(start: data[0], count: Int(block.frameLength)))
             }
-            try file.read(into: buffer)
-            return Self.floats(from: buffer)
+        } catch {
+            throw TranscriberError.fluidAudio(error as NSError)
         }
-
-        // Slow path: convert into target format in one shot.
-        guard let inBuffer = AVAudioPCMBuffer(
-            pcmFormat: processingFormat,
-            frameCapacity: frameCount
-        ) else {
-            throw TranscriberError.fluidAudio(
-                NSError(domain: "Jot.Transcriber", code: -2)
-            )
-        }
-        try file.read(into: inBuffer)
-
-        guard let converter = AVAudioConverter(
-            from: processingFormat,
-            to: AudioFormat.target
-        ) else {
-            throw TranscriberError.fluidAudio(
-                NSError(domain: "Jot.Transcriber", code: -3)
-            )
-        }
-
-        let ratio = AudioFormat.sampleRate / processingFormat.sampleRate
-        let outCapacity = AVAudioFrameCount(Double(inBuffer.frameLength) * ratio + 1024)
-        guard let outBuffer = AVAudioPCMBuffer(
-            pcmFormat: AudioFormat.target,
-            frameCapacity: outCapacity
-        ) else {
-            throw TranscriberError.fluidAudio(
-                NSError(domain: "Jot.Transcriber", code: -4)
-            )
-        }
-
-        var supplied = false
-        var convertError: NSError?
-        let status = converter.convert(to: outBuffer, error: &convertError) { _, inputStatus in
-            if supplied {
-                inputStatus.pointee = .noDataNow
-                return nil
-            }
-            supplied = true
-            inputStatus.pointee = .haveData
-            return inBuffer
-        }
-
-        switch status {
-        case .error:
-            if let convertError { throw TranscriberError.fluidAudio(convertError) }
-            throw TranscriberError.fluidAudio(
-                NSError(domain: "Jot.Transcriber", code: -5)
-            )
-        default:
-            break
-        }
-
-        return Self.floats(from: outBuffer)
+        return samples
     }
 
-    private static func floats(from buffer: AVAudioPCMBuffer) -> [Float] {
-        guard let data = buffer.floatChannelData else { return [] }
-        let count = Int(buffer.frameLength)
-        return Array(UnsafeBufferPointer(start: data[0], count: count))
-    }
 }
