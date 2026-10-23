@@ -6,8 +6,8 @@
 # it is what people already have installed, and renaming it would orphan them.
 # scripts/publish-cask.sh copies this file into the tap.
 cask "mac" do
-  version "1.23.5"
-  sha256 "de77e4c479f94f4ef7eae5f1cbf5db8afcd2b6bda8de879d7e73370f218a6f5d"
+  version "1.23.6"
+  sha256 "f33e1fa2b9777f7eddaa2664f94b1740381eb86e15d0af7f2dd4e8b248046b23"
 
   url "https://github.com/vineetu/JOT-Transcribe/releases/download/v#{version}/Jot.dmg",
       verified: "github.com/vineetu/JOT-Transcribe/"

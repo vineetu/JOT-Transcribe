@@ -3,13 +3,13 @@
     <channel>
         <title>Jot</title>
         <item>
-            <title>1.23.5</title>
-            <pubDate>Fri, 09 Oct 2026 17:05:00 -0700</pubDate>
-            <sparkle:version>293</sparkle:version>
-            <sparkle:shortVersionString>1.23.5</sparkle:shortVersionString>
+            <title>1.23.6</title>
+            <pubDate>Thu, 22 Oct 2026 22:14:25 -0700</pubDate>
+            <sparkle:version>295</sparkle:version>
+            <sparkle:shortVersionString>1.23.6</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/vineetu/JOT-Transcribe/releases/latest/download/Jot.dmg" length="29481014" type="application/octet-stream" sparkle:edSignature="ne5qJ/N3xw56M9ic9slD8t6SrxiCnpS9ULobm9HCB6QItGWDz5vt6PlErvYoe7H4as7dFZeirM4plI4PsIfwBw=="/>
+            <enclosure url="https://github.com/vineetu/JOT-Transcribe/releases/latest/download/Jot.dmg" length="29506435" type="application/octet-stream" sparkle:edSignature="Z1EcvGmRv9l3vxXmMGKgGrM//8BddKtDZoy+cSbGKvEFpWdqVe/1fD8Ddnd6qq2O4y3eUxWoEAVywELicXQmDA=="/>
         </item>
     </channel>
 </rss>
